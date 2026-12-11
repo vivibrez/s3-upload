@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>File upload</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1b1b1f; --muted:#6b6b76; --bg:#f6f6f8; --card:#fff; --line:#e3e3e8; --accent:#4f46e5; --ok:#15803d; --err:#b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#ececf1; --muted:#9a9aa6; --bg:#111114; --card:#1b1b20; --line:#2c2c33; --accent:#818cf8; --ok:#4ade80; --err:#f87171; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:640px; margin:48px auto; padding:0 16px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; }
+  #drop { border:2px dashed var(--line); border-radius:10px; padding:32px 16px; text-align:center; cursor:pointer; transition:border-color .15s, background .15s; }
+  #drop.over { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 8%, transparent); }
+  #drop strong { color:var(--accent); }
+  button { font:inherit; border:0; border-radius:8px; padding:10px 18px; background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; gap:12px; align-items:center; justify-content:space-between; margin-top:16px; }
+  ul { list-style:none; padding:0; margin:16px 0 0; }
+  li { padding:10px 0; border-top:1px solid var(--line); font-size:14px; }
+  .name { display:flex; justify-content:space-between; gap:12px; }
+  .name span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .status { color:var(--muted); white-space:nowrap; }
+  .status.ok { color:var(--ok); } .status.err { color:var(--err); }
+  progress { width:100%; height:6px; margin-top:6px; accent-color:var(--accent); }
+  .msg { color:var(--err); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Upload files</h1>
+  <p class="sub" id="meta">Checking your upload link…</p>
+
+  <div class="card hidden" id="bad">
+    <p class="msg" id="badMsg"></p>
+  </div>
+
+  <div class="card hidden" id="app">
+    <!-- Hidden fields filled from the link -->
+    <input type="hidden" id="uploadUrl">
+    <input type="hidden" id="uploadFields">
+
+    <label id="drop" for="files">
+      <div><strong>Choose files</strong> or drag them here</div>
+      <div class="sub" style="margin:4px 0 0">You can select several files at once.</div>
+    </label>
+    <input type="file" id="files" multiple class="hidden">
+    <ul id="list"></ul>
+    <div class="row">
+      <span class="sub" id="summary" style="margin:0"></span>
+      <button id="go" disabled>Upload</button>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const CONCURRENCY = 3;
+  let config = null;        // { url, fields }
+  let policy = null;        // decoded policy document
+  let queue = [];           // { file, el, state }
+
+  function fail(text) {
+    $('meta').textContent = 'This upload link cannot be used.';
+    $('badMsg').textContent = text;
+    $('bad').classList.remove('hidden');
+  }
+
+  function b64urlDecode(s) {
+    s = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const bin = atob(s);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  }
+
+  function parseLink() {
+    const raw = location.hash.slice(1);
+    if (!raw) return fail('The link is missing its upload token. Ask for a new link.');
+    try {
+      config = JSON.parse(b64urlDecode(raw));
+      if (!config.url || !config.fields || !config.fields.key) throw new Error('incomplete');
+      const p = config.fields.policy || config.fields.Policy;
+      if (p) policy = JSON.parse(atob(p));
+    } catch (e) {
+      config = null;
+      return fail('The upload token is damaged. Copy the whole link and try again.');
+    }
+    $('uploadUrl').value = config.url;
+    $('uploadFields').value = JSON.stringify(config.fields);
+
+    const parts = [];
+    const prefix = config.fields.key.replace('${filename}', '');
+    if (prefix) parts.push('Files go to ' + prefix);
+    if (policy && policy.expiration) {
+      const exp = new Date(policy.expiration);
+      if (exp < new Date()) return fail('This upload link expired on ' + exp.toLocaleString() + '. Ask for a new link.');
+      parts.push('link valid until ' + exp.toLocaleString());
+    }
+    const max = maxSize();
+    if (max) parts.push('max ' + fmt(max) + ' per file');
+    $('meta').textContent = parts.join(' · ') || 'Ready.';
+    $('app').classList.remove('hidden');
+  }
+
+  function conditions() { return (policy && policy.conditions) || []; }
+  function maxSize() {
+    const c = conditions().find((c) => Array.isArray(c) && c[0] === 'content-length-range');
+    return c ? Number(c[2]) : 0;
+  }
+  function allowsContentType() {
+    return conditions().some((c) =>
+      (Array.isArray(c) && String(c[1]).toLowerCase() === '$content-type') ||
+      (!Array.isArray(c) && Object.keys(c).some((k) => k.toLowerCase() === 'content-type')));
+  }
+  function fmt(n) {
+    const u = ['B','KB','MB','GB','TB']; let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : n) + ' ' + u[i];
+  }
+
+  function addFiles(files) {
+    const max = maxSize();
+    for (const file of files) {
+      const li = document.createElement('li');
+      li.innerHTML = '<div class="name"><span></span><span class="status"></span></div><progress max="100" value="0"></progress>';
+      li.querySelector('.name span').textContent = file.name + ' (' + fmt(file.size) + ')';
+      const item = { file, el: li, state: 'ready' };
+      if (max && file.size > max) setStatus(item, 'Too large', 'err', 'skip');
+      else setStatus(item, 'Ready', '');
+      $('list').appendChild(li);
+      queue.push(item);
+    }
+    refresh();
+  }
+
+  function setStatus(item, text, cls, state) {
+    const s = item.el.querySelector('.status');
+    s.textContent = text; s.className = 'status ' + (cls || '');
+    if (state) item.state = state;
+  }
+
+  function refresh() {
+    const ready = queue.filter((q) => q.state === 'ready').length;
+    const done = queue.filter((q) => q.state === 'done').length;
+    const busy = queue.some((q) => q.state === 'uploading');
+    $('go').disabled = !ready || busy;
+    $('summary').textContent = queue.length ? done + ' of ' + queue.length + ' uploaded' : '';
+  }
+
+  function uploadOne(item) {
+    return new Promise((resolve) => {
+      const form = new FormData();
+      for (const [k, v] of Object.entries(config.fields)) {
+        form.append(k, k === 'key' ? v.replace('${filename}', item.file.name) : v);
+      }
+      if (allowsContentType()) form.append('Content-Type', item.file.type || 'application/octet-stream');
+      form.append('file', item.file); // must be the last field
+
+      const xhr = new XMLHttpRequest();
+      const bar = item.el.querySelector('progress');
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar.value = (e.loaded / e.total) * 100; };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          bar.value = 100; setStatus(item, 'Uploaded', 'ok', 'done');
+        } else {
+          const m = /<Message>([^<]+)<\/Message>/.exec(xhr.responseText || '');
+          setStatus(item, 'Failed: ' + (m ? m[1] : 'HTTP ' + xhr.status), 'err', 'ready');
+        }
+        refresh(); resolve();
+      };
+      xhr.onerror = () => {
+        setStatus(item, 'Failed: network or CORS error', 'err', 'ready');
+        refresh(); resolve();
+      };
+      setStatus(item, 'Uploading…', '', 'uploading');
+      xhr.open('POST', config.url);
+      xhr.send(form);
+    });
+  }
+
+  async function uploadAll() {
+    const todo = queue.filter((q) => q.state === 'ready');
+    refresh();
+    let i = 0;
+    const worker = async () => { while (i < todo.length) await uploadOne(todo[i++]); };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, todo.length) }, worker));
+    refresh();
+  }
+
+  $('files').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+  $('go').addEventListener('click', uploadAll);
+  const drop = $('drop');
+  ['dragenter','dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave','drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', (e) => addFiles(e.dataTransfer.files));
+  window.addEventListener('beforeunload', (e) => { if (queue.some((q) => q.state === 'uploading')) e.preventDefault(); });
+
+  parseLink();
+})();
+</script>
+</body>
+</html>
